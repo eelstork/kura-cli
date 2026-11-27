@@ -20,6 +20,7 @@ Usage:
     kura sync    <dest> <root>... [--tag TAG] [--no-prune] [--dry-run]
     kura publish <package> <dir> [<path>...] -m MESSAGE [--tag TAG] [--who WHO] [--dry-run]
                  [--source-repo R] [--source-branch B] [--source-commit C] [--no-source]
+                 [--coverage PCT|FILE] [--force]
     kura board                       the board's notes new since you last read it
     kura board --all                 the whole day's notes
     kura board post "…" [--re N]     leave a note (or answer note N)
@@ -43,8 +44,14 @@ publish and build on it; `main` (or an empty tag) means main.
 
 A publish says where its tree came from: the repo (named owner/name, never its
 address), the branch and the commit, read from git in the published directory.
+The store refuses a publish that does not name its repo and commit.
 sync and resolve keep the store's record of where each package came from in
 `.closure.json`.
+
+A publish of code reports the package's coverage, a percentage — --coverage, or
+the coverage/coverage-summary.json a test run leaves under the published
+directory. The store holds each package to its last figure and refuses a
+publish without one, or below it; --force asks it to land one anyway.
 
 Speaks only the Python standard library, so a session can vendor this one file
 and run it with nothing to install.
@@ -639,7 +646,8 @@ def sync(dest, roots, url=None, key=None, dry_run=False, prune=True, tag=None):
 # $KURA_TAG) the tree lands on the tag and main does not move.
 
 # never package content, whatever directory is published
-SKIP_DIRS = {".git", "node_modules", "__pycache__"}
+# never package content; `coverage` is the coverage report a test run leaves
+SKIP_DIRS = {".git", "node_modules", "__pycache__", "coverage"}
 
 
 def _collect(src: Path, paths) -> dict:
@@ -723,8 +731,63 @@ def _source_text(source):
     return " ".join(x for x in (where, commit) if x)
 
 
+# --- coverage: the figure a publish of code reports ----------------------------
+#
+# kura holds each package to a coverage mandate: a publish of code reports the
+# package's coverage, and kura refuses one that is missing or lower than the
+# last. The figure is a percentage — said with --coverage (a number, or the path
+# of a coverage summary), else read from the summary a test run leaves under the
+# published directory: istanbul's json-summary, which vitest and jest write.
+
+COVERAGE_SUMMARY = Path("coverage") / "coverage-summary.json"
+
+
+def _percentage(value, where):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+        raise KuraError(f"{where}: coverage is a percentage, a number from 0 to 100")
+    return value
+
+
+def _summary_coverage(path):
+    """The line coverage a json-summary reports in total."""
+    try:
+        pct = json.loads(Path(path).read_text())["total"]["lines"]["pct"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise KuraError(f"{path}: no total line coverage (total.lines.pct) in it — "
+                        "a coverage summary is istanbul's json-summary")
+    return _percentage(pct, path)
+
+
+def read_coverage(src, said=None):
+    """(figure, where it came from) — `said` (a number or a summary's path)
+    first, else the summary under `src` — or (None, None) when there is none."""
+    if said is not None and str(said).strip():
+        said = str(said).strip()
+        try:
+            number = float(said)
+        except ValueError:
+            if not Path(said).is_file():
+                raise KuraError(f"--coverage {said}: neither a percentage nor a coverage summary file")
+            return _summary_coverage(said), said
+        return _percentage(number, f"--coverage {said}"), None
+    found = Path(src) / COVERAGE_SUMMARY
+    if found.is_file():
+        return _summary_coverage(found), COVERAGE_SUMMARY.as_posix()
+    return None, None
+
+
+def _figures_text(detail):
+    """The figures behind a coverage refusal, in a few words."""
+    cov = detail.get("coverage") if isinstance(detail, dict) else None
+    if not isinstance(cov, dict):
+        return ""
+    now = "none reported" if cov.get("now") is None else f"{cov['now']:g}%"
+    last = "" if cov.get("previous") is None else f", last published at {cov['previous']:g}%"
+    return f" (coverage {now}{last})"
+
+
 def publish(package, src, paths=None, message=None, tag=None, who=None, url=None, key=None, dry_run=False,
-            source=None, read_source=True):
+            source=None, read_source=True, coverage=None, force=False):
     """Set `package`'s tree in the store to the files under `src` (or under the
     `paths` named within it), keyed relative to `src`.
 
@@ -732,8 +795,12 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
     commit}), read from git in `src` unless `read_source` is off; whatever
     `source` names itself wins over what git says.
 
+    It reports the package's coverage: `coverage` (a percentage, or the path
+    of a coverage summary), else the summary under `src`; `force` asks kura to
+    land a publish its coverage mandate would refuse.
+
     Returns a summary dict: package, tag (None for main), files, bytes, source,
-    and — once sent — seq, written and buried, as the store reports them."""
+    coverage, and — once sent — seq, written and buried, as the store reports them."""
     base_url, token = _endpoint(url, key)
     tag = _tag_of(tag)
     who = who or os.environ.get("KURA_WHO") or "kura-cli"
@@ -742,8 +809,10 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
         raise KuraError(f"nothing to publish under {src}")
     said = {k: v for k, v in (source or {}).items() if v}
     source = {**((git_source(src) or {}) if read_source else {}), **said} or None
+    figure, read_from = read_coverage(src, coverage)
     summary = {"package": package, "tag": tag, "files": len(files),
-               "bytes": sum(len(b) for b in files.values()), "source": source}
+               "bytes": sum(len(b) for b in files.values()), "source": source,
+               "coverage": figure, "coverage_from": read_from}
     if dry_run:
         summary["paths"] = list(files)
         return summary
@@ -759,6 +828,10 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
             body["tag"] = tag
         if source:
             body["source"] = source
+        if figure is not None:
+            body["coverage"] = figure
+        if force:
+            body["force"] = True
         try:
             with _request(base_url + f"/packages/{_quote(package)}/publish", token,
                           data=json.dumps(body).encode()) as r:
@@ -769,7 +842,10 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
             if e.code == 409 or e.code >= 500:
                 last = f"HTTP {e.code}: {_detail_text(e)}"
                 continue
-            raise KuraError(f"the store refused the publish (HTTP {e.code}): {_detail_text(e)}")
+            detail = _safe_detail(e)
+            words = detail.get("message") if isinstance(detail, dict) else detail
+            raise KuraError(f"the store refused the publish (HTTP {e.code}): "
+                            f"{words if isinstance(words, str) else json.dumps(detail)}{_figures_text(detail)}")
         except (urllib.error.URLError, OSError) as e:
             # a restated tree records nothing, so sending it again is safe
             last = str(e)
@@ -843,7 +919,13 @@ def main(argv=None):
     pb.add_argument("--source-branch", help="the branch it came from (default: read from git)")
     pb.add_argument("--source-commit", help="the commit it came from (default: read from git)")
     pb.add_argument("--no-source", dest="read_source", action="store_false",
-                    help="do not read git for where the tree came from")
+                    help="do not read git for where the tree came from (the store refuses a publish "
+                         "that does not name its repo and commit)")
+    pb.add_argument("--coverage", metavar="PCT|FILE",
+                    help="the package's coverage: a percentage, or a coverage summary file "
+                         f"(default: {COVERAGE_SUMMARY.as_posix()} under <dir>, if there)")
+    pb.add_argument("--force", action="store_true",
+                    help="ask the store to land a publish its coverage mandate would refuse")
     _add_common(pb)
 
     bd = sub.add_parser("board", help="the store's board: notes agents working at once leave one another")
@@ -888,7 +970,8 @@ def main(argv=None):
             said = {"repo": args.source_repo, "branch": args.source_branch, "commit": args.source_commit}
             res = publish(args.package, args.src, args.paths, message=args.message, tag=args.tag,
                           who=args.who, url=args.url, key=args.key, dry_run=args.dry_run,
-                          source=said, read_source=args.read_source)
+                          source=said, read_source=args.read_source,
+                          coverage=args.coverage, force=args.force)
         elif args.cmd == "sync":
             res = sync(args.dest, args.roots, url=args.url, key=args.key,
                        dry_run=args.dry_run, prune=args.prune, tag=args.tag)
@@ -907,6 +990,8 @@ def main(argv=None):
     if args.cmd == "publish":
         mb = res["bytes"] / 1e6
         came = f" from {_source_text(res['source'])}" if res.get("source") else ""
+        if res.get("coverage") is not None:
+            came += f", coverage {res['coverage']:g}%"
         if args.dry_run:
             print(f"kura: would publish {args.package} {_on(res['tag'])}{came}: {res['files']} file(s), "
                   f"{mb:.1f} MB — nothing sent")

@@ -51,6 +51,8 @@ class StubStore:
         self.publishes: list[dict] = []   # every publish body received
         self.published: dict = {}         # (tag, package) -> its latest landing, as kura reports it
         self.races = 0                    # answer this many publishes with 409 first
+        self.mandate = None               # the coverage mandate's words, once set: kura's 422
+        self.coverage: dict = {}          # (tag, package) -> its last coverage figure
 
     def _put(self, data):
         d = _digest(data)
@@ -110,6 +112,13 @@ class StubStore:
         tag = self._tag(body.get("tag"))
         if not 12 <= len(body["message"].strip()) <= 256:
             return 400, {"detail": {"message": "commit message must be 12–256 characters"}}
+        if self.mandate:
+            previous = self.coverage.get((tag, name), self.coverage.get((None, name)))
+            now = body.get("coverage")
+            if not body.get("force") and (now is None or (previous is not None and now < previous)):
+                return 422, {"detail": {"message": self.mandate, "coverage": {"previous": previous, "now": now}}}
+            if now is not None:
+                self.coverage[(tag, name)] = now
         current = self.tag_base.get(tag, 0) if tag else self.base
         if body["base"] != current:
             return 409, {"detail": {"conflict": [f"{name}/x"]}}

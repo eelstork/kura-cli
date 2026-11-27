@@ -43,6 +43,7 @@ kura resolve <dest> <root>... [--tag TAG] [--no-prune] [--dry-run] [--quiet]
 kura sync    <dest> <root>... [--tag TAG] [--no-prune] [--dry-run] [--quiet]
 kura publish <package> <dir> [<path>...] -m MESSAGE [--tag TAG] [--who WHO] [--dry-run] [--quiet]
              [--source-repo R] [--source-branch B] [--source-commit C] [--no-source]
+             [--coverage PCT|FILE] [--force]
 ```
 
 Every command also takes `--url URL` and `--key KEY`.
@@ -80,8 +81,8 @@ kura: anicu: 30 file(s) -> ./ext/anicu; wrote 0, skipped 30 (0 blob(s), 0.0 MB f
 to the files under `<dir>` — all of it, or just the files and directories named
 under it — keyed by their path relative to `<dir>`. Whatever the package held
 that is not in the new tree is buried, in the same changeset. `-m` says why
-(the store wants 12–256 characters). `.git`, `node_modules` and `__pycache__`
-directories are never published.
+(the store wants 12–256 characters). `.git`, `node_modules`, `__pycache__` and
+`coverage` directories are never published.
 
 ```sh
 $ kura publish metropolis . src/settle src/supply src/view/bend.ts -m "metropolis: markets on the square"
@@ -110,6 +111,31 @@ kura: published planetoid on main from eelstork/planetoid@main 161955b: 412 file
   directory not in git sends no source at all.
 - `--source-repo`, `--source-branch` and `--source-commit` say it yourself and
   win over git; `--no-source` sends none.
+- The store refuses a publish that does not name its repo and commit, so every
+  package can be traced to the repo that produces it. `--force` does not
+  change that.
+
+### Coverage
+
+The store holds every package to a coverage mandate: a publish of code reports
+the package's coverage, a percentage, and the store refuses a publish that
+reports none, or less than the package's last publish did. The refusal comes in
+the store's words, with both figures.
+
+The figure is `--coverage` — a number, or the path of a coverage summary — or
+else the summary a test run leaves at `coverage/coverage-summary.json` under
+`<dir>` (istanbul's `json-summary`, which vitest and jest write; its total line
+coverage is the figure).
+
+```sh
+$ npx vitest run --coverage --coverage.reporter=json-summary
+$ kura publish planetoid . src -m "planetoid: publish the world engine"
+kura: published planetoid on main from eelstork/planetoid@main 161955b, coverage 82.4%: 412 file(s), 3 written, 0 buried (4.1 MB)
+```
+
+`--force` asks the store to land a publish the mandate would refuse; the
+package is held to that figure from then on. A tree with no code needs no
+figure.
 
 ## Tags
 
