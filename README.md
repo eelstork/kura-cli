@@ -86,12 +86,17 @@ that is not in the new tree is buried, in the same changeset. `-m` says why
 
 ```sh
 $ kura publish metropolis . src/settle src/supply src/view/bend.ts -m "metropolis: markets on the square"
-kura: published metropolis on main: 51 file(s), 3 written, 1 buried (0.4 MB); buried metropolis/src/settle/old.ts
+kura: published metropolis on main: 51 file(s), 3 written, 1 buried (0.4 MB, 4 file(s) sent); buried metropolis/src/settle/old.ts
 ```
 
-It reads the store's base just before sending, and if another publish moved it
-first, reads it again and retries. `--dry-run` lists what would be sent and
-sends nothing.
+It reads the package's files and the store's base in one request, then sends
+the tree in one more: every file named by its digest, with the bytes of only
+those the store does not hold yet, raw and streamed. A file that has not
+changed is not sent, so a publish costs what changed, not what the package
+weighs. If another publish moved the base first, it reads both again and
+retries. Against a store from before streamed publishes it sends every file in
+one JSON body, as it used to. `--dry-run` lists what would be sent and sends
+nothing.
 
 ### Where a package came from
 

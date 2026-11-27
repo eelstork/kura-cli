@@ -816,26 +816,25 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
     if dry_run:
         summary["paths"] = list(files)
         return summary
-    encoded = {rel: base64.b64encode(data).decode() for rel, data in files.items()}
+    said = {"who": who, "message": message or ""}
+    if tag:
+        said["tag"] = tag
+    if source:
+        said["source"] = source
+    if figure is not None:
+        said["coverage"] = figure
+    if force:
+        said["force"] = True
+    streams = True  # until the store shows it is from before publish2
     last = None
     for attempt in range(len(RACE_BACKOFF) + 1):
         if attempt:
             time.sleep(RACE_BACKOFF[attempt - 1])
-        # read the base anew each time: a race means another publish moved it
-        store_base = _tag_base(base_url, token, tag) if tag else _get_json(base_url, "/base", token)["base"]
-        body = {"who": who, "base": store_base, "message": message or "", "files": encoded}
-        if tag:
-            body["tag"] = tag
-        if source:
-            body["source"] = source
-        if figure is not None:
-            body["coverage"] = figure
-        if force:
-            body["force"] = True
         try:
-            with _request(base_url + f"/packages/{_quote(package)}/publish", token,
-                          data=json.dumps(body).encode()) as r:
-                res = json.loads(r.read())
+            res = _publish_streamed(base_url, token, package, tag, said, files) if streams else None
+            if res is None:
+                streams = False
+                res = _publish_json(base_url, token, package, tag, said, files)
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise KuraError(f"the store rejected the key ({e.code}) — check KURA_KEY")
@@ -851,8 +850,68 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
             last = str(e)
             continue
         summary.update(seq=res.get("seq"), written=res.get("written"), buried=res.get("buried", []))
+        if "sent" in res:
+            summary["sent"] = res["sent"]
         return summary
     raise KuraError(f"could not publish {package} after {len(RACE_BACKOFF) + 1} attempts ({last})")
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _publish_streamed(base_url, token, package, tag, said, files):
+    """Publish in one streamed request (POST /packages/{name}/publish2): a
+    header naming every file by its digest, then raw bytes for only the files
+    the store does not hold. What it holds, and the base, come from the
+    package's manifest — one request, as the base alone was. None from a store
+    from before publish2, which does not say the base with its manifest.
+
+    Wire format: uint32 big-endian header length, the header as JSON, then per
+    file sent the /blobs2 frame — uint32 digest length, the digest, uint64 blob
+    length, the raw bytes."""
+    query = f"/manifest?package={_quote(package)}" + (f"&tag={_quote(tag)}" if tag else "")
+    with _request(base_url + query, token) as r:
+        said_base, said_tag = r.headers.get("X-Kura-Base"), r.headers.get("X-Kura-Tag")
+        held = set(json.loads(r.read()).values())
+    if said_base is None:
+        return None
+    if tag and said_tag != tag:
+        raise _too_old(tag)
+    digests = {rel: _digest(data) for rel, data in files.items()}
+    head = json.dumps({**said, "base": int(said_base), "files": digests}).encode()
+    parts, sent = [struct.pack(">I", len(head)), head], set()
+    for rel, data in files.items():
+        d = digests[rel]
+        if d in held or d in sent:
+            continue
+        sent.add(d)
+        name = d.encode("ascii")
+        parts += [struct.pack(">I", len(name)) + name + struct.pack(">Q", len(data)), data]
+    req = urllib.request.Request(
+        base_url + f"/packages/{_quote(package)}/publish2", data=parts, method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream",
+                 "Content-Length": str(sum(len(p) for p in parts))})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            res = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 405):
+            return None
+        raise
+    return {**res, "sent": len(sent)}
+
+
+def _publish_json(base_url, token, package, tag, said, files):
+    """Publish as one JSON body with every file base64'd: the way a store from
+    before publish2 takes it."""
+    # read the base anew each time: a race means another publish moved it
+    store_base = _tag_base(base_url, token, tag) if tag else _get_json(base_url, "/base", token)["base"]
+    body = {**said, "base": store_base,
+            "files": {rel: base64.b64encode(data).decode() for rel, data in files.items()}}
+    with _request(base_url + f"/packages/{_quote(package)}/publish", token,
+                  data=json.dumps(body).encode()) as r:
+        return json.loads(r.read())
 
 
 # --- CLI -------------------------------------------------------------------
@@ -998,7 +1057,8 @@ def main(argv=None):
         else:
             buried = res.get("buried") or []
             print(f"kura: published {args.package} {_on(res['tag'])}{came}: {res['files']} file(s), "
-                  f"{res.get('written')} written, {len(buried)} buried ({mb:.1f} MB)"
+                  f"{res.get('written')} written, {len(buried)} buried ({mb:.1f} MB"
+                  + (f", {res['sent']} file(s) sent)" if "sent" in res else ")")
                   + (f"; buried {', '.join(buried)}" if buried else ""))
     elif args.cmd == "sync":
         n = len(res["packages"])
