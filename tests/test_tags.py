@@ -39,8 +39,13 @@ class StubStore:
     `knows_tags=False` plays a store from before tags: it ignores `tag`
     wherever it appears, exactly as an older kura would."""
 
-    def __init__(self, knows_tags=True):
+    def __init__(self, knows_tags=True, streams=False):
         self.knows_tags = knows_tags
+        # `streams` plays a store with POST /packages/{name}/publish2, whose
+        # package manifest carries the base (X-Kura-Base); off, a store before it
+        self.streams = streams
+        self.requests: list[tuple[str, str]] = []  # (method, path) of every request
+        self.streamed: list[list[str]] = []        # per publish2, the digests whose bytes came
         self.blobs: dict[str, bytes] = {}
         self.files: dict[str, dict[str, str]] = {}                 # main: package -> {path: digest}
         self.deps: dict[str, list[str]] = {}
@@ -51,6 +56,8 @@ class StubStore:
         self.publishes: list[dict] = []   # every publish body received
         self.published: dict = {}         # (tag, package) -> its latest landing, as kura reports it
         self.races = 0                    # answer this many publishes with 409 first
+        self.mandate = None               # the coverage mandate's words, once set: kura's 422
+        self.coverage: dict = {}          # (tag, package) -> its last coverage figure
 
     def _put(self, data):
         d = _digest(data)
@@ -102,6 +109,29 @@ class StubStore:
             out.update(tag=tag, tagged=sorted(seen & set(carried)), tag_base=self.tag_base.get(tag, 0))
         return out
 
+    def publish2(self, name, raw):
+        """The streamed publish: the header, then frames; turned into the body
+        /publish takes, so both land the same way."""
+        (n,) = struct.unpack(">I", raw[:4])
+        header, at, sent = json.loads(raw[4:4 + n]), 4 + n, []
+        while at < len(raw):
+            (dn,) = struct.unpack(">I", raw[at:at + 4])
+            d = raw[at + 4:at + 4 + dn].decode("ascii")
+            at += 4 + dn
+            (size,) = struct.unpack(">Q", raw[at:at + 8])
+            data = raw[at + 8:at + 8 + size]
+            at += 8 + size
+            if _digest(data) != d or d not in header["files"].values():
+                return 400, {"detail": {"message": f"bad bytes for {d}"}}
+            self.blobs[d] = data
+            sent.append(d)
+        self.streamed.append(sent)
+        missing = sorted(p for p, d in header["files"].items() if d not in self.blobs)
+        if missing:
+            return 400, {"detail": {"message": "no content sent or held", "missing": missing}}
+        files = {p: base64.b64encode(self.blobs[d]).decode() for p, d in header.pop("files").items()}
+        return self.publish(name, {**header, "files": files})
+
     def publish(self, name, body):
         self.publishes.append(body)
         if self.races:
@@ -110,6 +140,13 @@ class StubStore:
         tag = self._tag(body.get("tag"))
         if not 12 <= len(body["message"].strip()) <= 256:
             return 400, {"detail": {"message": "commit message must be 12–256 characters"}}
+        if self.mandate:
+            previous = self.coverage.get((tag, name), self.coverage.get((None, name)))
+            now = body.get("coverage")
+            if not body.get("force") and (now is None or (previous is not None and now < previous)):
+                return 422, {"detail": {"message": self.mandate, "coverage": {"previous": previous, "now": now}}}
+            if now is not None:
+                self.coverage[(tag, name)] = now
         current = self.tag_base.get(tag, 0) if tag else self.base
         if body["base"] != current:
             return 409, {"detail": {"conflict": [f"{name}/x"]}}
@@ -136,9 +173,11 @@ def _make_handler(store: StubStore):
         def log_message(self, *a):
             pass
 
-        def _json(self, code, obj):
+        def _json(self, code, obj, headers=None):
             body = json.dumps(obj).encode()
             self.send_response(code)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -151,6 +190,7 @@ def _make_handler(store: StubStore):
             return False
 
         def do_GET(self):
+            store.requests.append(("GET", urlparse(self.path).path))
             if not self._auth():
                 return
             u = urlparse(self.path)
@@ -163,7 +203,12 @@ def _make_handler(store: StubStore):
             if u.path == "/base":
                 self._json(200, {"base": store.tag_base.get(tag, 0), "tag": tag} if tag else {"base": store.base})
             elif u.path == "/manifest":
-                self._json(200, store.package_on(q["package"], tag))
+                headers = {}
+                if store.streams:
+                    headers["X-Kura-Base"] = str(store.tag_base.get(tag, 0) if tag else store.base)
+                    if tag:
+                        headers["X-Kura-Tag"] = tag
+                self._json(200, store.package_on(q["package"], tag), headers)
             elif u.path == "/closure":
                 self._json(200, store.closure([r for r in q.get("roots", "").split(",") if r], tag))
             elif u.path.startswith("/blob/"):
@@ -176,9 +221,14 @@ def _make_handler(store: StubStore):
                 self._json(404, {"detail": "Not Found"})
 
         def do_POST(self):
+            store.requests.append(("POST", urlparse(self.path).path))
             if not self._auth():
                 return
             path = urlparse(self.path).path
+            if store.streams and path.startswith("/packages/") and path.endswith("/publish2"):
+                code, out = store.publish2(path.split("/")[2], self.rfile.read(int(self.headers["Content-Length"])))
+                self._json(code, out)
+                return
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             if path.startswith("/packages/") and path.endswith("/publish"):
                 code, out = store.publish(path.split("/")[2], body)
@@ -201,9 +251,10 @@ def _make_handler(store: StubStore):
 
 class TagTest(unittest.TestCase):
     knows_tags = True
+    streams = False
 
     def setUp(self):
-        self.store = StubStore(knows_tags=self.knows_tags)
+        self.store = StubStore(knows_tags=self.knows_tags, streams=self.streams)
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(self.store))
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         host, port = self.httpd.server_address

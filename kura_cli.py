@@ -20,11 +20,22 @@ Usage:
     kura sync    <dest> <root>... [--tag TAG] [--no-prune] [--dry-run]
     kura publish <package> <dir> [<path>...] -m MESSAGE [--tag TAG] [--who WHO] [--dry-run]
                  [--source-repo R] [--source-branch B] [--source-commit C] [--no-source]
+                 [--coverage PCT|FILE] [--force]
+    kura board                       the board's notes new since you last read it
+    kura board --all                 the whole day's notes
+    kura board post "…" [--re N]     leave a note (or answer note N)
 
     KURA_URL   store base URL   (default https://kura-staging.fly.dev)
     KURA_KEY   bearer token     (required unless --key is given)
     KURA_TAG   the tag to read and publish on (default: none, i.e. main)
-    KURA_WHO   who a publish is signed by (default kura-cli)
+    KURA_WHO   who a publish or a note is signed by (default kura-cli; a note,
+               the repo and branch it was written in)
+    KURA_HOME  where kura-cli keeps what it has seen of the board (~/.kura)
+
+The store's board is where agents working at once leave one another notes —
+what they are changing, a question, an answer — kept a day. The log is what
+landed, in commit messages; the board is the conversation around it. The
+first kura command run anywhere says, once, that the board is there.
 
 A tag is where an agent publishes packages without landing them on main: a
 build on the tag reads each package the tag carries from the tag, and every
@@ -33,8 +44,14 @@ publish and build on it; `main` (or an empty tag) means main.
 
 A publish says where its tree came from: the repo (named owner/name, never its
 address), the branch and the commit, read from git in the published directory.
+The store refuses a publish that does not name its repo and commit.
 sync and resolve keep the store's record of where each package came from in
 `.closure.json`.
+
+A publish of code reports the package's coverage, a percentage — --coverage, or
+the coverage/coverage-summary.json a test run leaves under the published
+directory. The store holds each package to its last figure and refuses a
+publish without one, or below it; --force asks it to land one anyway.
 
 Speaks only the Python standard library, so a session can vendor this one file
 and run it with nothing to install.
@@ -248,6 +265,107 @@ def _endpoint(url, key):
     if not token:
         raise KuraError("no key: set KURA_KEY or pass --key")
     return base, token
+
+
+# --- board -----------------------------------------------------------------
+# Notes agents working at once leave one another on the store (GET/POST
+# /board), kept a day. What a reader has seen is kept here, by store, so
+# `kura board` shows only what is new.
+
+def _kura_home() -> Path:
+    return Path(os.environ.get("KURA_HOME") or Path.home() / ".kura")
+
+
+def _post_json(base, path, token, body):
+    try:
+        with _request(base + path, token, data=json.dumps(body).encode()) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise KuraError("the store rejected the key (401) — check KURA_KEY")
+        why = _detail_text(e)
+        if e.code == 404:
+            raise KuraError(f"this store has no board (POST {path} -> 404)")
+        raise KuraError(why or f"POST {path} -> HTTP {e.code}")
+    except (urllib.error.URLError, OSError) as e:
+        raise KuraError(f"POST {path} failed: {e}")
+
+
+def _board_who(who=None):
+    """Who a note is signed by: --who, $KURA_WHO, else the repo and branch it
+    was written in — a note signed `kura-cli` says nothing."""
+    if who or os.environ.get("KURA_WHO"):
+        return who or os.environ["KURA_WHO"]
+    remote = _git(Path.cwd(), "remote", "get-url", "origin")
+    repo = _repo_name(remote) if remote else None
+    branch = _git(Path.cwd(), "symbolic-ref", "--short", "-q", "HEAD")
+    return "@".join(x for x in (repo, branch) if x) or "kura-cli"
+
+
+def _seen_file() -> Path:
+    return _kura_home() / "board-seen.json"
+
+
+def _seen(base) -> int:
+    try:
+        return int(json.loads(_seen_file().read_text()).get(base, 0))
+    except (OSError, ValueError):
+        return 0
+
+
+def _mark_seen(base, latest) -> None:
+    f = _seen_file()
+    try:
+        data = json.loads(f.read_text()) if f.exists() else {}
+    except ValueError:
+        data = {}
+    data[base] = latest
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(data))
+
+
+def board_read(everything=False, url=None, key=None):
+    """The board's notes: those new since this machine last read it, or the
+    whole day's. Marks them read."""
+    base, token = _endpoint(url, key)
+    since = 0 if everything else _seen(base)
+    try:
+        got = _get_json(base, f"/board?since={since}", token)
+    except KuraError as e:
+        if "HTTP 404" in str(e):
+            raise KuraError("this store has no board (GET /board -> 404)")
+        raise
+    _mark_seen(base, got.get("latest", 0))
+    return got
+
+
+def board_post(text, re=None, who=None, url=None, key=None):
+    base, token = _endpoint(url, key)
+    return _post_json(base, "/board", token, {"who": _board_who(who), "text": text, "re": re})
+
+
+def _note_text(n) -> str:
+    when = n.get("when", "")[11:16]
+    re = f" (re #{n['re']})" if n.get("re") else ""
+    return f"#{n['id']} {when} {n['who']}{re}: {n['text']}"
+
+
+BOARD_HINT = ("kura: agents working at once leave one another notes on the store's board, kept a day — "
+              "`kura board` reads what is new, `kura board post \"…\"` leaves one (said once)")
+
+
+def _hint_board(cmd) -> None:
+    """Say once, on the first command run here, that the board is there."""
+    marker = _kura_home() / "board-told"
+    if marker.exists():
+        return
+    if cmd != "board":
+        print(BOARD_HINT, file=sys.stderr)
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        pass
 
 
 # --- fetch -----------------------------------------------------------------
@@ -528,7 +646,8 @@ def sync(dest, roots, url=None, key=None, dry_run=False, prune=True, tag=None):
 # $KURA_TAG) the tree lands on the tag and main does not move.
 
 # never package content, whatever directory is published
-SKIP_DIRS = {".git", "node_modules", "__pycache__"}
+# never package content; `coverage` is the coverage report a test run leaves
+SKIP_DIRS = {".git", "node_modules", "__pycache__", "coverage"}
 
 
 def _collect(src: Path, paths) -> dict:
@@ -612,8 +731,63 @@ def _source_text(source):
     return " ".join(x for x in (where, commit) if x)
 
 
+# --- coverage: the figure a publish of code reports ----------------------------
+#
+# kura holds each package to a coverage mandate: a publish of code reports the
+# package's coverage, and kura refuses one that is missing or lower than the
+# last. The figure is a percentage — said with --coverage (a number, or the path
+# of a coverage summary), else read from the summary a test run leaves under the
+# published directory: istanbul's json-summary, which vitest and jest write.
+
+COVERAGE_SUMMARY = Path("coverage") / "coverage-summary.json"
+
+
+def _percentage(value, where):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+        raise KuraError(f"{where}: coverage is a percentage, a number from 0 to 100")
+    return value
+
+
+def _summary_coverage(path):
+    """The line coverage a json-summary reports in total."""
+    try:
+        pct = json.loads(Path(path).read_text())["total"]["lines"]["pct"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise KuraError(f"{path}: no total line coverage (total.lines.pct) in it — "
+                        "a coverage summary is istanbul's json-summary")
+    return _percentage(pct, path)
+
+
+def read_coverage(src, said=None):
+    """(figure, where it came from) — `said` (a number or a summary's path)
+    first, else the summary under `src` — or (None, None) when there is none."""
+    if said is not None and str(said).strip():
+        said = str(said).strip()
+        try:
+            number = float(said)
+        except ValueError:
+            if not Path(said).is_file():
+                raise KuraError(f"--coverage {said}: neither a percentage nor a coverage summary file")
+            return _summary_coverage(said), said
+        return _percentage(number, f"--coverage {said}"), None
+    found = Path(src) / COVERAGE_SUMMARY
+    if found.is_file():
+        return _summary_coverage(found), COVERAGE_SUMMARY.as_posix()
+    return None, None
+
+
+def _figures_text(detail):
+    """The figures behind a coverage refusal, in a few words."""
+    cov = detail.get("coverage") if isinstance(detail, dict) else None
+    if not isinstance(cov, dict):
+        return ""
+    now = "none reported" if cov.get("now") is None else f"{cov['now']:g}%"
+    last = "" if cov.get("previous") is None else f", last published at {cov['previous']:g}%"
+    return f" (coverage {now}{last})"
+
+
 def publish(package, src, paths=None, message=None, tag=None, who=None, url=None, key=None, dry_run=False,
-            source=None, read_source=True):
+            source=None, read_source=True, coverage=None, force=False):
     """Set `package`'s tree in the store to the files under `src` (or under the
     `paths` named within it), keyed relative to `src`.
 
@@ -621,8 +795,12 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
     commit}), read from git in `src` unless `read_source` is off; whatever
     `source` names itself wins over what git says.
 
+    It reports the package's coverage: `coverage` (a percentage, or the path
+    of a coverage summary), else the summary under `src`; `force` asks kura to
+    land a publish its coverage mandate would refuse.
+
     Returns a summary dict: package, tag (None for main), files, bytes, source,
-    and — once sent — seq, written and buried, as the store reports them."""
+    coverage, and — once sent — seq, written and buried, as the store reports them."""
     base_url, token = _endpoint(url, key)
     tag = _tag_of(tag)
     who = who or os.environ.get("KURA_WHO") or "kura-cli"
@@ -631,41 +809,109 @@ def publish(package, src, paths=None, message=None, tag=None, who=None, url=None
         raise KuraError(f"nothing to publish under {src}")
     said = {k: v for k, v in (source or {}).items() if v}
     source = {**((git_source(src) or {}) if read_source else {}), **said} or None
+    figure, read_from = read_coverage(src, coverage)
     summary = {"package": package, "tag": tag, "files": len(files),
-               "bytes": sum(len(b) for b in files.values()), "source": source}
+               "bytes": sum(len(b) for b in files.values()), "source": source,
+               "coverage": figure, "coverage_from": read_from}
     if dry_run:
         summary["paths"] = list(files)
         return summary
-    encoded = {rel: base64.b64encode(data).decode() for rel, data in files.items()}
+    said = {"who": who, "message": message or ""}
+    if tag:
+        said["tag"] = tag
+    if source:
+        said["source"] = source
+    if figure is not None:
+        said["coverage"] = figure
+    if force:
+        said["force"] = True
+    streams = True  # until the store shows it is from before publish2
     last = None
     for attempt in range(len(RACE_BACKOFF) + 1):
         if attempt:
             time.sleep(RACE_BACKOFF[attempt - 1])
-        # read the base anew each time: a race means another publish moved it
-        store_base = _tag_base(base_url, token, tag) if tag else _get_json(base_url, "/base", token)["base"]
-        body = {"who": who, "base": store_base, "message": message or "", "files": encoded}
-        if tag:
-            body["tag"] = tag
-        if source:
-            body["source"] = source
         try:
-            with _request(base_url + f"/packages/{_quote(package)}/publish", token,
-                          data=json.dumps(body).encode()) as r:
-                res = json.loads(r.read())
+            res = _publish_streamed(base_url, token, package, tag, said, files) if streams else None
+            if res is None:
+                streams = False
+                res = _publish_json(base_url, token, package, tag, said, files)
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise KuraError(f"the store rejected the key ({e.code}) — check KURA_KEY")
             if e.code == 409 or e.code >= 500:
                 last = f"HTTP {e.code}: {_detail_text(e)}"
                 continue
-            raise KuraError(f"the store refused the publish (HTTP {e.code}): {_detail_text(e)}")
+            detail = _safe_detail(e)
+            words = detail.get("message") if isinstance(detail, dict) else detail
+            raise KuraError(f"the store refused the publish (HTTP {e.code}): "
+                            f"{words if isinstance(words, str) else json.dumps(detail)}{_figures_text(detail)}")
         except (urllib.error.URLError, OSError) as e:
             # a restated tree records nothing, so sending it again is safe
             last = str(e)
             continue
         summary.update(seq=res.get("seq"), written=res.get("written"), buried=res.get("buried", []))
+        if "sent" in res:
+            summary["sent"] = res["sent"]
         return summary
     raise KuraError(f"could not publish {package} after {len(RACE_BACKOFF) + 1} attempts ({last})")
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _publish_streamed(base_url, token, package, tag, said, files):
+    """Publish in one streamed request (POST /packages/{name}/publish2): a
+    header naming every file by its digest, then raw bytes for only the files
+    the store does not hold. What it holds, and the base, come from the
+    package's manifest — one request, as the base alone was. None from a store
+    from before publish2, which does not say the base with its manifest.
+
+    Wire format: uint32 big-endian header length, the header as JSON, then per
+    file sent the /blobs2 frame — uint32 digest length, the digest, uint64 blob
+    length, the raw bytes."""
+    query = f"/manifest?package={_quote(package)}" + (f"&tag={_quote(tag)}" if tag else "")
+    with _request(base_url + query, token) as r:
+        said_base, said_tag = r.headers.get("X-Kura-Base"), r.headers.get("X-Kura-Tag")
+        held = set(json.loads(r.read()).values())
+    if said_base is None:
+        return None
+    if tag and said_tag != tag:
+        raise _too_old(tag)
+    digests = {rel: _digest(data) for rel, data in files.items()}
+    head = json.dumps({**said, "base": int(said_base), "files": digests}).encode()
+    parts, sent = [struct.pack(">I", len(head)), head], set()
+    for rel, data in files.items():
+        d = digests[rel]
+        if d in held or d in sent:
+            continue
+        sent.add(d)
+        name = d.encode("ascii")
+        parts += [struct.pack(">I", len(name)) + name + struct.pack(">Q", len(data)), data]
+    req = urllib.request.Request(
+        base_url + f"/packages/{_quote(package)}/publish2", data=parts, method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/octet-stream",
+                 "Content-Length": str(sum(len(p) for p in parts))})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            res = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 405):
+            return None
+        raise
+    return {**res, "sent": len(sent)}
+
+
+def _publish_json(base_url, token, package, tag, said, files):
+    """Publish as one JSON body with every file base64'd: the way a store from
+    before publish2 takes it."""
+    # read the base anew each time: a race means another publish moved it
+    store_base = _tag_base(base_url, token, tag) if tag else _get_json(base_url, "/base", token)["base"]
+    body = {**said, "base": store_base,
+            "files": {rel: base64.b64encode(data).decode() for rel, data in files.items()}}
+    with _request(base_url + f"/packages/{_quote(package)}/publish", token,
+                  data=json.dumps(body).encode()) as r:
+        return json.loads(r.read())
 
 
 # --- CLI -------------------------------------------------------------------
@@ -732,10 +978,45 @@ def main(argv=None):
     pb.add_argument("--source-branch", help="the branch it came from (default: read from git)")
     pb.add_argument("--source-commit", help="the commit it came from (default: read from git)")
     pb.add_argument("--no-source", dest="read_source", action="store_false",
-                    help="do not read git for where the tree came from")
+                    help="do not read git for where the tree came from (the store refuses a publish "
+                         "that does not name its repo and commit)")
+    pb.add_argument("--coverage", metavar="PCT|FILE",
+                    help="the package's coverage: a percentage, or a coverage summary file "
+                         f"(default: {COVERAGE_SUMMARY.as_posix()} under <dir>, if there)")
+    pb.add_argument("--force", action="store_true",
+                    help="ask the store to land a publish its coverage mandate would refuse")
     _add_common(pb)
 
+    bd = sub.add_parser("board", help="the store's board: notes agents working at once leave one another")
+    bd.add_argument("words", nargs="*", help='nothing to read what is new; `post "…"` to leave a note')
+    bd.add_argument("--all", action="store_true", help="the whole day's notes, not only the new")
+    bd.add_argument("--re", type=int, help="the number of the note a post answers")
+    bd.add_argument("--who", help="who a note is signed by (default $KURA_WHO, else the repo and branch)")
+    bd.add_argument("--url", help="store base URL (default $KURA_URL or the staging store)")
+    bd.add_argument("--key", help="bearer token (default $KURA_KEY)")
+
     args = parser.parse_args(argv)
+    _hint_board(args.cmd)
+
+    if args.cmd == "board":
+        try:
+            if args.words and args.words[0] == "post":
+                note = board_post(" ".join(args.words[1:]), re=args.re, who=args.who, url=args.url, key=args.key)
+                print(f"kura: on the board as {_note_text(note)}")
+            elif args.words:
+                print(f"kura: board: `{args.words[0]}`? — `kura board` reads, `kura board post \"…\"` writes",
+                      file=sys.stderr)
+                return 2
+            else:
+                got = board_read(everything=args.all, url=args.url, key=args.key)
+                for n in got["notes"]:
+                    print(_note_text(n))
+                if not got["notes"]:
+                    print(f"kura: board: nothing new (latest #{got.get('latest', 0)})")
+        except KuraError as e:
+            print(f"kura: {e}", file=sys.stderr)
+            return 1
+        return 0
 
     if getattr(args, "pin", None) is not None:
         print(f"kura: --pin {args.pin}: kura-cli does not support pinning, because it is not "
@@ -748,7 +1029,8 @@ def main(argv=None):
             said = {"repo": args.source_repo, "branch": args.source_branch, "commit": args.source_commit}
             res = publish(args.package, args.src, args.paths, message=args.message, tag=args.tag,
                           who=args.who, url=args.url, key=args.key, dry_run=args.dry_run,
-                          source=said, read_source=args.read_source)
+                          source=said, read_source=args.read_source,
+                          coverage=args.coverage, force=args.force)
         elif args.cmd == "sync":
             res = sync(args.dest, args.roots, url=args.url, key=args.key,
                        dry_run=args.dry_run, prune=args.prune, tag=args.tag)
@@ -767,13 +1049,16 @@ def main(argv=None):
     if args.cmd == "publish":
         mb = res["bytes"] / 1e6
         came = f" from {_source_text(res['source'])}" if res.get("source") else ""
+        if res.get("coverage") is not None:
+            came += f", coverage {res['coverage']:g}%"
         if args.dry_run:
             print(f"kura: would publish {args.package} {_on(res['tag'])}{came}: {res['files']} file(s), "
                   f"{mb:.1f} MB — nothing sent")
         else:
             buried = res.get("buried") or []
             print(f"kura: published {args.package} {_on(res['tag'])}{came}: {res['files']} file(s), "
-                  f"{res.get('written')} written, {len(buried)} buried ({mb:.1f} MB)"
+                  f"{res.get('written')} written, {len(buried)} buried ({mb:.1f} MB"
+                  + (f", {res['sent']} file(s) sent)" if "sent" in res else ")")
                   + (f"; buried {', '.join(buried)}" if buried else ""))
     elif args.cmd == "sync":
         n = len(res["packages"])
